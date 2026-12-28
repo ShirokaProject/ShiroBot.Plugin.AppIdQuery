@@ -12,6 +12,7 @@
     <PackageReference Include="ShiroBot.SDK" />
     <Compile Include="../../src/Plugin.cs" Link="Plugin.cs" />
     <Compile Include="../../src/RawProtoReader.cs" Link="RawProtoReader.cs" />
+    <Compile Include="../../src/VersionLookup.cs" Link="VersionLookup.cs" />
   </ItemGroup>
 
 </Project>

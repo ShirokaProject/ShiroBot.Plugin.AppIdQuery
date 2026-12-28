@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using ShiroBot.Model.QQ;
@@ -8,11 +10,73 @@ using ShiroBot.SDK.Core;
 using ShiroBot.SDK.Models;
 using ShiroBot.SDK.Plugin;
 
+if (args.Length >= 2 && args[0] == "--version-server")
+{
+    // Tiny local HTTP server for VersionLookup end-to-end tests: /ok, /notfound, /bad, /wrongid, /error
+    var port = int.Parse(args[1]);
+    var listener = new TcpListener(IPAddress.Loopback, port);
+    listener.Start();
+    Console.WriteLine("ready");
+    var done = new ManualResetEventSlim();
+    _ = Task.Run(async () =>
+    {
+        while (!done.IsSet)
+        {
+            TcpClient client;
+            try { client = await listener.AcceptTcpClientAsync(); }
+            catch { break; }
+            using var connection = client;
+            await using var socket = client.GetStream();
+            using var reader = new StreamReader(socket, Encoding.ASCII, leaveOpen: true);
+            var request = await reader.ReadLineAsync();
+            if (request is null) continue;
+            while (!string.IsNullOrEmpty(await reader.ReadLineAsync())) { }
+            var url = new Uri("http://127.0.0.1" + request.Split(' ')[1]);
+            var path = url.AbsolutePath;
+            var query = url.Query.Split("subid=").Last();
+            var status = 200;
+            string body;
+            switch (path)
+            {
+                case "/ok":
+                    body = "{\"code\":200,\"data\":{\"sub_appid\":" + query + ",\"ver\":\"Android 9.5.0.44475 GuanWang\"}}";
+                    break;
+                case "/notfound":
+                    body = "{\"code\":404}";
+                    break;
+                case "/wrongid":
+                    body = "{\"code\":200,\"data\":{\"sub_appid\":1,\"ver\":\"x\"}}";
+                    break;
+                case "/bad":
+                    body = "{\"code\":500,\"msg\":\"down\"}";
+                    break;
+                case "/oversize":
+                    body = "{\"code\":200,\"data\":{\"sub_appid\":" + query + ",\"ver\":\"" + new string('a', 4 * 1024 * 1024 + 16) + "\"}}";
+                    break;
+                default:
+                    status = 404;
+                    body = "{}";
+                    break;
+            }
+            var bytes = Encoding.UTF8.GetBytes(body);
+            var header = Encoding.ASCII.GetBytes($"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n");
+            await socket.WriteAsync(header);
+            await socket.WriteAsync(bytes);
+        }
+    });
+    await Task.Delay(Timeout.Infinite);
+    return 0;
+}
+
 var failures = new List<string>();
 void Check(bool condition, string name)
 {
     if (!condition) failures.Add(name);
 }
+
+// Local end-to-end HTTP checks must not go through an environment proxy.
+foreach (var name in new[] { "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" })
+    Environment.SetEnvironmentVariable(name, null);
 
 // ---------------------------------------------------------------------------
 // Unit checks: protobuf routing_head + debug text + command parsing
@@ -109,7 +173,9 @@ void Check(bool condition, string name)
 var replyCapture = new List<string>();
 var config = new PluginConfig
 {
-    Enabled = true
+    Enabled = true,
+    ApiBaseUrl = "",
+    TimeoutSeconds = 1
 };
 var rawApi = new FakeRawApi();
 var context = FakeContext.Create(rawApi, config, replyCapture);
@@ -132,13 +198,23 @@ MessageEvent Group(string text, string messageId = "42") => new()
     Segments = [new TextSegment(text)]
 };
 
-// appid present in raw debug text
+// appid present in raw debug text; default empty URL -> appid only
 {
     rawApi.Result = RawReport(1001, 537413087);
     var reply = await Run(Group("#appid"));
-    Check(reply == "{\"sub_appid\":537413087}", "from_instid surfaced without version");
-    Check(!reply.Contains("ver"), "version field removed");
+    Check(reply == "{\"sub_appid\":537413087}", "empty URL returns appid only");
+    Check(!reply.Contains("ver"), "no version field without configured URL");
     Check(!reply.Contains("1001"), "from_appid not used as client subid");
+}
+
+// configured URL unreachable -> appid + fallback version text
+{
+    config.ApiBaseUrl = "http://127.0.0.1:1/";
+    rawApi.Result = RawReport(1001, 537413087);
+    var reply = await Run(Group("#appid"));
+    Check(reply.Contains("\"sub_appid\":537413087"), "from_instid used for version lookup");
+    Check(reply.Contains("\"ver\":"), "version API failure returns JSON");
+    config.ApiBaseUrl = "";
 }
 
 // quoted message is queried instead of the command itself
@@ -152,7 +228,7 @@ MessageEvent Group(string text, string messageId = "42") => new()
     };
     var reply = await Run(quote);
     Check(rawApi.Requests.SequenceEqual(["41"]), "quoted message id used for raw lookup");
-    Check(reply == "{\"sub_appid\":537200848}", "quoted message appid surfaced");
+    Check(reply.Contains("\"sub_appid\":537200848"), "quoted message appid surfaced");
     Check(!reply.Contains("InstID"), "absent inst id omitted");
 }
 
@@ -197,7 +273,7 @@ MessageEvent Group(string text, string messageId = "42") => new()
     Check(reply.Contains("未携带客户端 from_instid"), "missing client subid reported");
 }
 
-// protocol app id alone cannot replace client subid
+// explicit numeric query without raw API dependency
 {
     rawApi.Result = RawReport(1001, null);
     var reply = await Run(Group("#appid"));
@@ -212,7 +288,7 @@ MessageEvent Group(string text, string messageId = "42") => new()
 {
     rawApi.Result = "should not be called";
     var reply = await Run(Group("#appid 537413087"));
-    Check(reply == "{\"sub_appid\":537413087}", "explicit appid echoed without version");
+    Check(reply == "{\"sub_appid\":537413087}", "explicit appid echoed without URL");
 }
 
 // non-QQ platform stays silent
@@ -243,13 +319,59 @@ MessageEvent Group(string text, string messageId = "42") => new()
 
 await plugin.OnUnload();
 
+// ---------------------------------------------------------------------------
+// VersionLookup end-to-end against a local HTTP server
+// ---------------------------------------------------------------------------
+{
+    var port = 18000 + Random.Shared.Next(0, 1000);
+    var psi = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!, $"{typeof(Program).Assembly.Location} --version-server {port}")
+    {
+        RedirectStandardOutput = true
+    };
+    // Re-invoke the current AppIdQueryChecks binary via `dotnet <dll>` style when running through `dotnet run`.
+    psi = new System.Diagnostics.ProcessStartInfo
+    {
+        FileName = Environment.GetEnvironmentVariable("DOTNET_HOST_PATH") ?? "dotnet",
+        ArgumentList = { typeof(Program).Assembly.Location, "--version-server", port.ToString() },
+        RedirectStandardOutput = true,
+        RedirectStandardError = true
+    };
+    using var server = System.Diagnostics.Process.Start(psi)!;
+    if (await server.StandardOutput.ReadLineAsync() != "ready")
+        throw new Exception("测试 HTTP 服务无法启动 " + await server.StandardError.ReadToEndAsync());
+
+    var baseUrl = $"http://127.0.0.1:{port}/ok";
+    var ok = await VersionLookup.LookupAsync(baseUrl, 5, 537413087, CancellationToken.None);
+    Check(ok.Found && ok.Version == "Android 9.5.0.44475 GuanWang", "version lookup returns ver");
+
+    var notFound = await VersionLookup.LookupAsync($"http://127.0.0.1:{port}/notfound", 5, 537413087, CancellationToken.None);
+    Check(!notFound.Found, "404 response -> not found");
+
+    var threwWrong = false;
+    try { await VersionLookup.LookupAsync($"http://127.0.0.1:{port}/wrongid", 5, 537413087, CancellationToken.None); }
+    catch { threwWrong = true; }
+    Check(threwWrong, "mismatched sub_appid rejected");
+
+    var threwBad = false;
+    try { await VersionLookup.LookupAsync($"http://127.0.0.1:{port}/bad", 5, 537413087, CancellationToken.None); }
+    catch { threwBad = true; }
+    Check(threwBad, "non-200 code rejected");
+
+    var threwOversize = false;
+    try { await VersionLookup.LookupAsync($"http://127.0.0.1:{port}/oversize", 5, 537413087, CancellationToken.None); }
+    catch { threwOversize = true; }
+    Check(threwOversize, "oversized body rejected");
+
+    server.Kill(true);
+}
+
 if (failures.Count > 0)
 {
     Console.Error.WriteLine("FAILED: " + string.Join("; ", failures));
     return 1;
 }
 
-Console.WriteLine("AppIdQuery checks passed: protobuf routing_head decoding, debug-text base64 extraction, command parsing and appid-only plugin behavior.");
+Console.WriteLine("AppIdQuery checks passed: protobuf routing_head decoding, unknown-field skipping, debug-text base64 extraction, command parsing and plugin end-to-end behavior.");
 return 0;
 
 // ---------------------------------------------------------------------------
